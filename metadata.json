@@ -1,0 +1,6 @@
+{
+  "name": "초·중·고 수학·과학 단원별 타임어택 퀴즈",
+  "description": "초등학교부터 고등학교까지 교육과정 단원별 180초 타임어택 수학·과학 퀴즈와 오답 복습을 지원하는 학습 웹앱",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
