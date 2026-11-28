@@ -482,26 +482,13 @@ const customMaterialGenerator = {
     const cleanTitle = this.stripEmojis(title);
     const cleanText = this.stripEmojis(rawText);
 
-    let resolvedTitle = cleanTitle;
-    let resolvedAuthor = '';
-
-    if (cleanUrl && /youtube\.com|youtu\.be/i.test(cleanUrl)) {
-      const ytMeta = await this.fetchYoutubeMetadata(cleanUrl);
-      if (ytMeta && ytMeta.title) {
-        if (!resolvedTitle) {
-          resolvedTitle = ytMeta.title;
-        }
-        resolvedAuthor = ytMeta.author;
-      }
-    }
-
     const response = await fetch('/api/summarize-lecture', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sourceUrl: cleanUrl,
-        resolvedTitle,
-        resolvedAuthor,
+        resolvedTitle: cleanTitle,
+        resolvedAuthor: '',
         rawText: cleanText
       })
     });
@@ -510,7 +497,9 @@ const customMaterialGenerator = {
     if (!response.ok) {
       throw new Error(
         (parsed && typeof parsed.error === 'string' && parsed.error) ||
-          '강의 내용을 분석하는 중 서버 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.'
+          (response.status === 503 || response.status === 504
+            ? 'AI 분석 서버에 일시적으로 요청이 몰리고 있습니다. 몇 초 후 다시 시도해 주세요.'
+            : '강의 내용을 분석하는 중 서버 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.')
       );
     }
 
@@ -519,7 +508,7 @@ const customMaterialGenerator = {
     }
 
     const cleanInferred = this.stripEmojis(parsed.inferredTopic);
-    const finalTopic = cleanTitle || cleanInferred || resolvedTitle || '핵심 개념 정리';
+    const finalTopic = cleanTitle || cleanInferred || '핵심 개념 정리';
     const finalKeywords = (Array.isArray(parsed.keywords) ? parsed.keywords : [])
       .map((k) => this.stripEmojis(k).replace(/^#+/, '').trim())
       .filter(Boolean)
@@ -532,7 +521,7 @@ const customMaterialGenerator = {
       .map((p) => p.replace(/^\[[^\]]+\]\s*/, ''))
       .join(' ');
 
-    const combinedCheck = `${cleanTitle} ${cleanInferred} ${resolvedTitle} ${cleanText}`;
+    const combinedCheck = `${cleanTitle} ${cleanInferred} ${cleanText}`;
     const matchedKb = CURRICULUM_KNOWLEDGE_BASE.find((entry) =>
       entry.match.some((kw) => combinedCheck.includes(kw))
     );
@@ -562,9 +551,7 @@ const customMaterialGenerator = {
 
     return {
       inferredTopic: finalTopic,
-      platformLabel: resolvedAuthor
-        ? `유튜브 강의 · ${resolvedAuthor}`
-        : this.stripEmojis(parsed.platformLabel) || '온라인 학습 자료',
+      platformLabel: this.stripEmojis(parsed.platformLabel) || '온라인 학습 자료',
       sourceUrl: cleanUrl,
       keywords: finalKeywords,
       bulletPoints: finalBullets,

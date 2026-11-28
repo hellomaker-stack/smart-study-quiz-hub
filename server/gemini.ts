@@ -3,6 +3,9 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
 
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
 export function stripEmojis(text: string): string {
   return text
     .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
@@ -62,23 +65,31 @@ export interface LectureSummaryOutput {
   visualPack: LectureVisualPack;
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      const status = (error as { status?: number })?.status;
-      const isRetryable = status === 429 || status === 503 || status === 500 || status === undefined;
-      if (!isRetryable || attempt === maxRetries) {
-        throw error;
-      }
-      const delayMs = 600 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
+function isTransientOverloadError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    status === 503 ||
+    status === 500 ||
+    status === 429 ||
+    /UNAVAILABLE|high demand|overloaded|DEADLINE_EXCEEDED|timeout|fetch failed/i.test(message)
+  );
+}
+
+async function generateWithTimeout<T>(fn: () => Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('AI 응답 시간이 초과되었습니다.');
+      (err as { status?: number }).status = 504;
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fn(), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  throw lastError;
 }
 
 export async function summarizeLectureWithGemini(
@@ -111,99 +122,133 @@ export async function summarizeLectureWithGemini(
     .filter(Boolean)
     .join('\n');
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          '당신은 대한민국 초·중·고 수학·과학 교육과정 전문 교사입니다. 학생이 바로 복습하고 시험에 적용할 수 있도록 정확하고 명료한 한국어로만 응답하며, 이모지는 절대 사용하지 않습니다.',
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+  const requestConfig = {
+    systemInstruction:
+      '당신은 대한민국 초·중·고 수학·과학 교육과정 전문 교사입니다. 학생이 바로 복습하고 시험에 적용할 수 있도록 정확하고 명료한 한국어로만 응답하며, 이모지는 절대 사용하지 않습니다.',
+    thinkingConfig: {
+      thinkingLevel: ThinkingLevel.LOW,
+    },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        inferredTopic: {
+          type: Type.STRING,
+          description: '유튜브 수식어와 이모지를 제거한 깔끔한 교과 학습 주제 제목',
         },
-        responseMimeType: 'application/json',
-        responseSchema: {
+        platformLabel: {
+          type: Type.STRING,
+          description: '간결한 강의 출처 라벨 (예: 유튜브 강의 · EBSi)',
+        },
+        keywords: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '실제 교과 핵심 개념 용어 3~5개 (일반 수식어 제외)',
+        },
+        bulletPoints: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '[개념 정의], [핵심 공식·원리], [출제 포인트] 형식의 요약 3~4개',
+        },
+        visualPack: {
           type: Type.OBJECT,
+          description: '핵심 공식 카드와 3단계 적용 흐름',
           properties: {
-            inferredTopic: {
+            subtitle: {
               type: Type.STRING,
-              description: '유튜브 수식어와 이모지를 제거한 깔끔한 교과 학습 주제 제목',
+              description: '공식 및 도해 카드 상단 부제목 (간결한 개념 요약)',
             },
-            platformLabel: {
-              type: Type.STRING,
-              description: '간결한 강의 출처 라벨 (예: 유튜브 강의 · EBSi)',
-            },
-            keywords: {
+            formulas: {
               type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: '실제 교과 핵심 개념 용어 3~5개 (일반 수식어 제외)',
-            },
-            bulletPoints: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: '[개념 정의], [핵심 공식·원리], [출제 포인트] 형식의 요약 3~4개',
-            },
-            visualPack: {
-              type: Type.OBJECT,
-              description: '핵심 공식 카드와 3단계 적용 흐름',
-              properties: {
-                subtitle: {
-                  type: Type.STRING,
-                  description: '공식 및 도해 카드 상단 부제목 (간결한 개념 요약)',
-                },
-                formulas: {
-                  type: Type.ARRAY,
-                  description: '실제 교과 핵심 공식·성질·법칙 2~4개',
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      label: {
-                        type: Type.STRING,
-                        description: '공식 또는 원리 이름 (예: 항등식의 성질, 계수비교법)',
-                      },
-                      expression: {
-                        type: Type.STRING,
-                        description: '실제 수식, 관계식 또는 핵심 명제',
-                      },
-                      note: {
-                        type: Type.STRING,
-                        description: '공식 적용 조건 또는 한 줄 설명',
-                      },
-                    },
-                    required: ['label', 'expression', 'note'],
+              description: '실제 교과 핵심 공식·성질·법칙 2~4개',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  label: {
+                    type: Type.STRING,
+                    description: '공식 또는 원리 이름 (예: 항등식의 성질, 계수비교법)',
+                  },
+                  expression: {
+                    type: Type.STRING,
+                    description: '실제 수식, 관계식 또는 핵심 명제',
+                  },
+                  note: {
+                    type: Type.STRING,
+                    description: '공식 적용 조건 또는 한 줄 설명',
                   },
                 },
-                steps: {
-                  type: Type.ARRAY,
-                  description: '문제 풀이를 위한 3단계 적용 흐름',
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      badge: {
-                        type: Type.STRING,
-                        description: '단계 배지 (1단계, 2단계, 3단계)',
-                      },
-                      title: {
-                        type: Type.STRING,
-                        description: '단계 핵심 제목',
-                      },
-                      detail: {
-                        type: Type.STRING,
-                        description: '구체적인 풀이·적용 방법 설명',
-                      },
-                    },
-                    required: ['badge', 'title', 'detail'],
-                  },
-                },
+                required: ['label', 'expression', 'note'],
               },
-              required: ['subtitle', 'formulas', 'steps'],
+            },
+            steps: {
+              type: Type.ARRAY,
+              description: '문제 풀이를 위한 3단계 적용 흐름',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  badge: {
+                    type: Type.STRING,
+                    description: '단계 배지 (1단계, 2단계, 3단계)',
+                  },
+                  title: {
+                    type: Type.STRING,
+                    description: '단계 핵심 제목',
+                  },
+                  detail: {
+                    type: Type.STRING,
+                    description: '구체적인 풀이·적용 방법 설명',
+                  },
+                },
+                required: ['badge', 'title', 'detail'],
+              },
             },
           },
-          required: ['inferredTopic', 'platformLabel', 'keywords', 'bulletPoints', 'visualPack'],
+          required: ['subtitle', 'formulas', 'steps'],
         },
       },
-    })
-  );
+      required: ['inferredTopic', 'platformLabel', 'keywords', 'bulletPoints', 'visualPack'],
+    },
+  };
+
+  // Try primary model first; if experiencing temporary high demand (503/429/timeout),
+  // fail over cleanly to gemini-3.1-flash-lite so the user still gets fast AI analysis.
+  const attemptPlan = [
+    { model: PRIMARY_MODEL, timeoutMs: 12000 },
+    { model: FALLBACK_MODEL, timeoutMs: 12000 },
+    { model: FALLBACK_MODEL, timeoutMs: 12000 },
+  ];
+
+  let response = null;
+  let lastError: unknown;
+
+  for (let i = 0; i < attemptPlan.length; i++) {
+    const { model, timeoutMs } = attemptPlan[i];
+    try {
+      response = await generateWithTimeout(
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: requestConfig,
+          }),
+        timeoutMs
+      );
+      break;
+    } catch (error) {
+      lastError = error;
+      if (!isTransientOverloadError(error) || i === attemptPlan.length - 1) {
+        throw error;
+      }
+      console.warn(
+        `Model ${model} temporarily unavailable (attempt ${i + 1}), switching to fallback...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  if (!response) {
+    throw lastError ?? new Error('강의 분석 응답을 받지 못했습니다.');
+  }
 
   const jsonText = (response.text ?? '').trim();
   if (!jsonText) {
