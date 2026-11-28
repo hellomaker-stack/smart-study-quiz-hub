@@ -432,8 +432,8 @@ const customMaterialGenerator = {
             const meta = await res.json();
             if (meta && meta.title) {
               return {
-                title: String(meta.title).trim(),
-                author: meta.author_name ? String(meta.author_name).trim() : ''
+                title: this.stripEmojis(String(meta.title)),
+                author: meta.author_name ? this.stripEmojis(String(meta.author_name)) : ''
               };
             }
           }
@@ -447,16 +447,24 @@ const customMaterialGenerator = {
     }
   },
 
+  stripEmojis(text) {
+    return String(text || '')
+      .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  },
+
   buildGenericVisualPack(topic, keywords) {
-    const k1 = keywords[0] || '핵심 개념';
-    const k2 = keywords[1] || '원리 조건';
-    const k3 = keywords[2] || '실전 적용';
+    const cleanTopic = this.stripEmojis(topic) || '핵심 개념';
+    const k1 = this.stripEmojis(keywords[0]) || '핵심 개념';
+    const k2 = this.stripEmojis(keywords[1]) || '원리 조건';
+    const k3 = this.stripEmojis(keywords[2]) || '실전 적용';
     return {
-      subtitle: `${topic} 핵심 구조 도식`,
+      subtitle: `${cleanTopic} 핵심 구조 도식`,
       formulas: [
         {
-          label: '핵심 개념 연결 공식',
-          expression: `[${k1}]  +  [${k2}]  →  [${k3}]`,
+          label: '핵심 개념 연결 구조',
+          expression: `${k1} · ${k2} → ${k3}`,
           note: '정의와 성립 조건을 결합해 문제 상황에 적용합니다.'
         }
       ],
@@ -471,8 +479,8 @@ const customMaterialGenerator = {
 
   async summarizeLectureLinkAsync({ title, sourceUrl, rawText }) {
     const cleanUrl = (sourceUrl || '').trim();
-    const cleanTitle = (title || '').trim();
-    const cleanText = (rawText || '').trim();
+    const cleanTitle = this.stripEmojis(title);
+    const cleanText = this.stripEmojis(rawText);
 
     let resolvedTitle = cleanTitle;
     let resolvedAuthor = '';
@@ -487,61 +495,82 @@ const customMaterialGenerator = {
       }
     }
 
-    if (cleanUrl) {
-      try {
-        const response = await fetch('/api/summarize-lecture', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sourceUrl: cleanUrl,
-            resolvedTitle,
-            resolvedAuthor,
-            rawText: cleanText
-          })
-        });
+    const response = await fetch('/api/summarize-lecture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceUrl: cleanUrl,
+        resolvedTitle,
+        resolvedAuthor,
+        rawText: cleanText
+      })
+    });
 
-        if (response && response.ok) {
-          const parsed = await response.json();
-          if (parsed && parsed.inferredTopic && Array.isArray(parsed.bulletPoints)) {
-            const cleanInferred = String(parsed.inferredTopic)
-              .replace(/[^\w\s가-힣·\-(),:]/g, '')
-              .trim();
-            const compiledSummaryText = parsed.bulletPoints
-              .map((p) => String(p).replace(/^\[[^\]]+\]\s*/, ''))
-              .join(' ');
-            const combinedCheck = `${cleanTitle} ${cleanInferred} ${resolvedTitle} ${cleanText}`;
-            const matchedKb = CURRICULUM_KNOWLEDGE_BASE.find((entry) =>
-              entry.match.some((kw) => combinedCheck.includes(kw))
-            );
-            return {
-              inferredTopic: cleanTitle || cleanInferred || resolvedTitle,
-              platformLabel: resolvedAuthor
-                ? `유튜브 강의 · ${resolvedAuthor}`
-                : parsed.platformLabel || '온라인 학습 자료',
-              sourceUrl: cleanUrl,
-              keywords: (parsed.keywords || []).slice(0, 5),
-              bulletPoints: parsed.bulletPoints.slice(0, 4),
-              visualPack:
-                matchedKb?.visualPack ||
-                this.buildGenericVisualPack(
-                  cleanTitle || cleanInferred || resolvedTitle,
-                  parsed.keywords || []
-                ),
-              compiledSummaryText
-            };
-          }
-        }
-      } catch (err) {
-        // 네트워크 오류 시 로컬 분석기로 폴백
-      }
+    const parsed = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(
+        (parsed && typeof parsed.error === 'string' && parsed.error) ||
+          '강의 내용을 분석하는 중 서버 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.'
+      );
     }
 
-    return this.summarizeLectureLink({
-      title: resolvedTitle,
+    if (!parsed || !parsed.inferredTopic || !Array.isArray(parsed.bulletPoints)) {
+      throw new Error('강의 분석 결과를 불러오지 못했습니다. 다시 시도해 주세요.');
+    }
+
+    const cleanInferred = this.stripEmojis(parsed.inferredTopic);
+    const finalTopic = cleanTitle || cleanInferred || resolvedTitle || '핵심 개념 정리';
+    const finalKeywords = (Array.isArray(parsed.keywords) ? parsed.keywords : [])
+      .map((k) => this.stripEmojis(k).replace(/^#+/, '').trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    const finalBullets = parsed.bulletPoints
+      .map((p) => this.stripEmojis(p))
+      .filter(Boolean)
+      .slice(0, 4);
+    const compiledSummaryText = finalBullets
+      .map((p) => p.replace(/^\[[^\]]+\]\s*/, ''))
+      .join(' ');
+
+    const combinedCheck = `${cleanTitle} ${cleanInferred} ${resolvedTitle} ${cleanText}`;
+    const matchedKb = CURRICULUM_KNOWLEDGE_BASE.find((entry) =>
+      entry.match.some((kw) => combinedCheck.includes(kw))
+    );
+
+    const serverPack = parsed.visualPack;
+    const hasServerVisualPack =
+      serverPack &&
+      ((Array.isArray(serverPack.formulas) && serverPack.formulas.length > 0) ||
+        (Array.isArray(serverPack.steps) && serverPack.steps.length > 0));
+
+    const visualPack = hasServerVisualPack
+      ? {
+          subtitle: this.stripEmojis(serverPack.subtitle) || `${finalTopic} 핵심 공식 및 원리`,
+          formulas: (serverPack.formulas || []).map((f) => ({
+            label: this.stripEmojis(f.label),
+            expression: this.stripEmojis(f.expression),
+            note: this.stripEmojis(f.note)
+          })),
+          visual: matchedKb?.visualPack?.visual || null,
+          steps: (serverPack.steps || []).map((s, idx) => ({
+            badge: this.stripEmojis(s.badge) || `${idx + 1}단계`,
+            title: this.stripEmojis(s.title),
+            detail: this.stripEmojis(s.detail)
+          }))
+        }
+      : matchedKb?.visualPack || this.buildGenericVisualPack(finalTopic, finalKeywords);
+
+    return {
+      inferredTopic: finalTopic,
+      platformLabel: resolvedAuthor
+        ? `유튜브 강의 · ${resolvedAuthor}`
+        : this.stripEmojis(parsed.platformLabel) || '온라인 학습 자료',
       sourceUrl: cleanUrl,
-      rawText: cleanText,
-      authorName: resolvedAuthor
-    });
+      keywords: finalKeywords,
+      bulletPoints: finalBullets,
+      visualPack,
+      compiledSummaryText
+    };
   },
 
   summarizeLectureLink({ title, sourceUrl, rawText, authorName }) {
@@ -2885,6 +2914,7 @@ function LectureScreen({
   const [lectureRawText, setLectureRawText] = useState('');
   const [currentSummary, setCurrentSummary] = useState(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analyzeError, setAnalyzeError] = useState('');
 
   const [quizCount, setQuizCount] = useState(5);
   const [quizDiff, setQuizDiff] = useState('응용');
@@ -2901,6 +2931,7 @@ function LectureScreen({
   const handleAnalyzeLecture = async () => {
     if (!lectureUrl.trim() && !lectureTitle.trim() && !lectureRawText.trim()) return;
     setIsAnalyzing(true);
+    setAnalyzeError('');
     try {
       const summary = await customMaterialGenerator.summarizeLectureLinkAsync({
         title: lectureTitle,
@@ -2911,6 +2942,13 @@ function LectureScreen({
         setLectureTitle(summary.inferredTopic);
       }
       setCurrentSummary(summary);
+    } catch (err) {
+      setCurrentSummary(null);
+      setAnalyzeError(
+        err instanceof Error && err.message
+          ? err.message
+          : '강의 분석 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.'
+      );
     } finally {
       setIsAnalyzing(false);
     }
@@ -2921,6 +2959,7 @@ function LectureScreen({
     setLectureTitle('');
     setLectureRawText('');
     setCurrentSummary(null);
+    setAnalyzeError('');
   };
 
   const handleSaveCurrentSummary = () => {
@@ -3021,6 +3060,12 @@ function LectureScreen({
               : '강의 링크 분석 및 핵심 내용 요약하기'}
           </span>
         </button>
+
+        {analyzeError && (
+          <div className="p-3.5 rounded-xl border border-red-200 bg-red-50 text-red-700 text-xs sm:text-sm font-semibold">
+            {analyzeError}
+          </div>
+        )}
       </div>
 
       {/* 생성된 강의 요약 카드 */}
